@@ -7,6 +7,8 @@ import hmac
 import json
 import re
 
+from privacyidea.lib.tokens.push_types import PushMode
+
 
 def identity_digest(user) -> str:
     """Bind a State to a resolved account, including its realm and resolver."""
@@ -57,7 +59,7 @@ def radius_attributes(packet_type: str, state: str = None, message: str = None) 
     return attributes
 
 
-def pending_push_response(tokens, transaction_id: str) -> dict | None:
+def pending_push_response(tokens, transaction_id: str, passw: str = None) -> dict | None:
     """Keep an unanswered PUSH pending without checking a wrong response."""
     from privacyidea.lib.challenge import get_challenges
 
@@ -68,10 +70,16 @@ def pending_push_response(tokens, transaction_id: str) -> dict | None:
                   if challenge.serial in serials and challenge.is_valid()]
     if any(challenge.get_otp_status()[1] is True for challenge in challenges):
         return None
-    if not any(challenge.is_open() for challenge in challenges):
+    pending = [challenge for challenge in challenges if challenge.is_open()]
+    if not pending:
         return None
-    message = "Confirm the PUSH on your device, then continue."
+    code_challenges = [challenge for challenge in pending
+                       if challenge.get_data().get("mode") == PushMode.CODE_TO_PHONE]
+    if passw and any(challenge.get_data().get("smartphone_confirmed") for challenge in code_challenges):
+        return None
+    message = ("Confirm the PUSH on your device and enter the code displayed there." if code_challenges
+               else "Confirm the PUSH on your device, then continue.")
     return {"transaction_id": transaction_id, "message": message, "messages": [message],
             "multi_challenge": [{"serial": challenge.serial, "type": "push",
                                  "transaction_id": transaction_id, "message": message}
-                                for challenge in challenges if challenge.is_open()]}
+                                for challenge in pending]}

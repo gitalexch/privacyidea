@@ -62,7 +62,7 @@ def _push_challenges(transaction_id, user):
         data = challenge.get_data()
         if (token is None or token.get_tokentype() != "push" or token.user != user
                 or challenge.get_session() == ChallengeSession.ENROLLMENT
-                or data.get("mode") not in (PushMode.STANDARD, PushMode.REQUIRE_PRESENCE)):
+                or data.get("mode") not in (PushMode.STANDARD, PushMode.REQUIRE_PRESENCE, PushMode.CODE_TO_PHONE)):
             raise ParameterError("This challenge is not supported by the FreeRADIUS response format")
     return challenges
 

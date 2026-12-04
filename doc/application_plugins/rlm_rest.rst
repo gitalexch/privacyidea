@@ -86,13 +86,16 @@ Requirements
 * The NAS must support PAP and a sequence of ``Access-Request``,
   ``Access-Challenge``, and continuation ``Access-Request``. The continuation must
   preserve ``User-Name`` and ``State`` and include ``User-Password``. A nonempty
-  placeholder such as ``continue`` is sufficient for standard PUSH because the
-  device supplies the cryptographic answer.
+  placeholder such as ``continue`` or an empty value is sufficient on a standard
+  PUSH continuation because the device supplies the cryptographic answer. For
+  ``push_code_to_phone``, the continuation must carry the code displayed on the
+  smartphone instead.
 * The user needs an enrolled PUSH token. Standard PUSH and
-  ``push_require_presence`` are supported. For presence confirmation, the
-  ``Reply-Message`` includes the choice to select on the device. Enrollment,
-  ``push_code_to_phone``, other challenge token types, and mixed transactions
-  containing other token types are outside this adapter's scope.
+  ``push_require_presence`` and ``push_code_to_phone`` are supported. For presence
+  confirmation, the ``Reply-Message`` includes the choice to select on the device.
+  For code-to-phone, it prompts the user to enter the code from their smartphone.
+  Enrollment, other challenge token types, and mixed transactions containing
+  other token types are outside this adapter's scope.
 * Disable the ``push_wait`` policy for these requests. The adapter rejects a
   request with that policy enabled before triggering a PUSH.
 * Keep TLS certificate and hostname verification enabled. Configure the trusted
@@ -200,7 +203,11 @@ response signing may add a ``signature`` key; rlm_rest ignores unknown attribute
 The integration relies on verified HTTPS for the server identity.
 
 The initial request checks the first factor and triggers PUSH using the existing
-authentication path. State is signed and bound to the requested and resolved
+authentication path. An empty initial ``pass`` is accepted with ``otppin=none``
+or an empty token PIN under ``otppin=tokenpin``; ``otppin=userstore`` still
+requires successful password verification by the user source. The example's
+attribute-presence check allows an empty ``User-Password`` value.
+State is signed and bound to the requested and resolved
 user, realm/resolver, HTTP peer, effective client IP, and NAS binding.
 Continuations also recheck ownership and the challenge's current validity.
 
@@ -209,8 +216,9 @@ creates another PUSH nor increases the token failcount or records a wrong-answer
 authentication event for waiting. It does not extend the challenge's validity.
 The normal pre-policies and authentication policies still apply.
 
-After device approval, the continuation runs the normal authentication and
-authorization path and consumes the approval once. An expired, declined,
+After device approval (and verification of the display code for code-to-phone),
+the continuation runs the normal authentication and authorization path and
+consumes the challenge once. An expired, declined,
 cancelled, already-used, or invalid transaction cannot grant access. With several
 PUSH tokens in the same transaction, an approved eligible token can complete the
 exchange; an unanswered eligible token can keep it pending.
@@ -219,6 +227,43 @@ No call to ``/validate/polltransaction`` is needed. A readiness result would not
 replace the final authentication. Authorization or conditional-access rejection,
 and response policies that remove required challenge details, fail closed.
 General RADIUS reply attribute mapping is not included.
+
+Code to phone workflow
+~~~~~~~~~~~~~~~~~~~~~~
+
+Enable the authentication policy :ref:`policy_push_code_to_phone` for these
+requests, with ``push_wait`` disabled. Do not enable ``push_require_presence``
+for the same requests: that mode takes precedence. The smartphone app must
+support code-to-phone, and the NAS must display the challenge prompt and send
+the user's response as PAP ``User-Password``. The FreeRADIUS configuration above
+already forwards that value unchanged; no additional module is needed.
+
+1. The NAS sends ``Access-Request`` with ``User-Name`` and the initial first
+   factor in ``User-Password``. FreeRADIUS posts ``user`` and ``pass`` to
+   ``/validate/radiuscheck?response_format=freeradius``.
+2. privacyIDEA creates the PUSH challenge. The adapter returns HTTP 200 with
+   ``Access-Challenge``, signed ``State``, and a ``Reply-Message`` asking for
+   the code displayed on the smartphone. FreeRADIUS sends those attributes to
+   the NAS.
+3. The smartphone signs its confirmation and posts it to ``/ttype/push``.
+   privacyIDEA generates the display code and returns it only to the smartphone.
+   Confirmation alone does not complete authentication.
+4. The user enters that code at the NAS. The NAS sends another ``Access-Request``
+   with the same ``User-Name`` and ``State`` and the code in ``User-Password``.
+   FreeRADIUS posts the code as ``pass`` and the signed State as ``state``.
+5. privacyIDEA verifies the smartphone confirmation and code using the normal
+   PUSH checker. A correct code can produce ``Access-Accept`` after the final
+   policies; the challenge is consumed once and cannot be replayed.
+
+A continuation before smartphone confirmation, or an empty continuation while
+waiting for the code, repeats ``Access-Challenge`` with the same State. It does
+not send another PUSH, increase the failcount, or extend the challenge lifetime.
+Once the smartphone has confirmed, a nonempty wrong code goes through the native
+PUSH check: it increases the token failcount and returns ``Access-Reject``. The
+NAS may terminate the exchange on that rejection. Declined, cancelled, expired,
+and already-consumed challenges cannot authenticate. Codes remain strings, so
+leading zeros are preserved. The adapter never includes the display code in
+``State`` or ``Reply-Message``.
 
 Implementation references
 ~~~~~~~~~~~~~~~~~~~~~~~~~

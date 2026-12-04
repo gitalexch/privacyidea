@@ -81,9 +81,10 @@ class PendingPushTestCase(unittest.TestCase):
         return SimpleNamespace(get_serial=lambda: serial, get_tokentype=lambda: kind)
 
     @staticmethod
-    def challenge(serial="push1", valid=True, approved=False, open=True):
+    def challenge(serial="push1", valid=True, approved=False, open=True, mode="standard", confirmed=False):
         return SimpleNamespace(serial=serial, is_valid=lambda: valid, is_open=lambda: open,
-                               get_otp_status=lambda: (0, approved))
+                               get_otp_status=lambda: (0, approved),
+                               get_data=lambda: {"mode": mode, "smartphone_confirmed": confirmed})
 
     def test_pending_and_multiple_pushes(self):
         challenges = [self.challenge(), self.challenge("push2")]
@@ -105,3 +106,21 @@ class PendingPushTestCase(unittest.TestCase):
         with patch("privacyidea.lib.challenge.get_challenges", return_value=[
                 self.challenge(), self.challenge("push2", approved=True, open=False)]):
             self.assertIsNone(pending_push_response([self.token(), self.token("push2")], "123"))
+
+    def test_code_to_phone_waits_for_device_and_nonempty_code(self):
+        for confirmed in (False, True):
+            for passw in (None, "", "07"):
+                challenge = self.challenge(mode="code_to_phone", confirmed=confirmed)
+                with self.subTest(confirmed=confirmed, passw=passw), \
+                        patch("privacyidea.lib.challenge.get_challenges", return_value=[challenge]):
+                    response = pending_push_response([self.token()], "123", passw)
+                    if confirmed and passw:
+                        self.assertIsNone(response)
+                    else:
+                        self.assertIn("enter the code", response["message"])
+
+    def test_confirmed_code_on_one_device_enters_normal_authentication(self):
+        challenges = [self.challenge(mode="code_to_phone"),
+                      self.challenge("push2", mode="code_to_phone", confirmed=True)]
+        with patch("privacyidea.lib.challenge.get_challenges", return_value=challenges):
+            self.assertIsNone(pending_push_response([self.token(), self.token("push2")], "123", "07"))

@@ -801,7 +801,7 @@ def check_token_list(token_object_list: list[TokenClass], passw: str, user: User
         if options.get("radius_rest") is not None:
             from privacyidea.lib.radiuschallenge import pending_push_response
             pending = pending_push_response(challenge_response_token_list,
-                                            options.get("transaction_id") or options.get("state"))
+                                            options.get("transaction_id") or options.get("state"), passw)
             if pending is not None:
                 pending[AUTH_EVENT_TYPE_KEY] = None
                 return False, pending

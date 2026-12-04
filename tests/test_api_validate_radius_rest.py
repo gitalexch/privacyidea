@@ -89,6 +89,7 @@ class RadiusRestPushTestCase(MyApiTestCase):
         response = self.post("/ttype/push", data)
         self.assertEqual(200, response.status_code, response.json)
         self.assertIs(True, response.json["result"]["value"])
+        return response.json.get("detail", {})
 
     def test_pending_approval_and_replay(self):
         state, transaction_id = self.start()
@@ -177,3 +178,81 @@ class RadiusRestPushTestCase(MyApiTestCase):
         self.assertIn(f"Select {choice}", response.json["reply:Reply-Message"]["value"])
         self.answer(transaction_id, presence=choice)
         self.packet(self.radius(state), "Access-Accept")
+
+    def test_code_to_phone_requires_device_confirmation_and_correct_code(self):
+        set_policy("radius-code", scope=SCOPE.AUTH, action=f"{PushAction.PUSH_CODE_TO_PHONE}=true")
+        state, transaction_id = self.start()
+        challenge, = get_challenges(transaction_id=transaction_id)
+        expiration = challenge.expiration
+        count = get_one_token(serial=self.serial).token.failcount
+        for passw in ("", "07"):
+            response = self.radius(state, **{"pass": passw})
+            self.packet(response, "Access-Challenge")
+            self.assertEqual(state, bytes.fromhex(response.json["reply:State"]["value"][2:]).decode())
+        challenge, = get_challenges(transaction_id=transaction_id)
+        self.assertEqual(expiration, challenge.expiration)
+        self.assertEqual(count, get_one_token(serial=self.serial).token.failcount)
+        assert_authentication_log([AuthEventType.CHALLENGE_TRIGGERED], transaction_id=transaction_id)
+        with patch("privacyidea.lib.tokens.pushtoken.secrets.randbelow", side_effect=[0, 7]):
+            code = self.answer(transaction_id)["display_code"]
+        self.assertEqual("07", code)
+        challenge, = get_challenges(transaction_id=transaction_id)
+        expiration = challenge.expiration
+        response = self.radius(state, **{"pass": ""})
+        self.packet(response, "Access-Challenge")
+        self.assertIn("enter the code", response.json["reply:Reply-Message"]["value"])
+        self.assertNotIn(code, response.json["reply:Reply-Message"]["value"])
+        self.assertNotIn("display_code", response.json)
+        self.assertEqual(state, bytes.fromhex(response.json["reply:State"]["value"][2:]).decode())
+        self.assertEqual(count, get_one_token(serial=self.serial).token.failcount)
+        self.assertEqual(expiration, get_challenges(transaction_id=transaction_id)[0].expiration)
+        self.packet(self.radius(state, **{"pass": code}), "Access-Accept")
+        self.assertEqual([], get_challenges(transaction_id=transaction_id))
+        self.packet(self.radius(state, **{"pass": code}), "Access-Reject")
+
+    def test_code_to_phone_wrong_code_uses_native_failcount(self):
+        set_policy("radius-code", scope=SCOPE.AUTH, action=f"{PushAction.PUSH_CODE_TO_PHONE}=true")
+        state, transaction_id = self.start()
+        code = self.answer(transaction_id)["display_code"]
+        wrong = "99" if code != "99" else "98"
+        count = get_one_token(serial=self.serial).token.failcount
+        self.packet(self.radius(state, **{"pass": wrong}), "Access-Reject")
+        self.assertEqual(count + 1, get_one_token(serial=self.serial).token.failcount)
+        self.assertEqual(1, len(get_challenges(transaction_id=transaction_id)))
+        self.packet(self.radius(state, **{"pass": code}), "Access-Accept")
+
+    def test_code_to_phone_without_pin(self):
+        set_policy("radius-code", scope=SCOPE.AUTH,
+                   action=f"{PushAction.PUSH_CODE_TO_PHONE}=true,otppin=none")
+        response = self.radius(**{"pass": ""})
+        self.packet(response, "Access-Challenge")
+        state = bytes.fromhex(response.json["reply:State"]["value"][2:]).decode()
+        challenge, = get_challenges(serial=self.serial)
+        code = self.answer(challenge.transaction_id)["display_code"]
+        self.packet(self.radius(state, **{"pass": code}), "Access-Accept")
+
+    def test_code_to_phone_decline_expiry_and_foreign_nas_cannot_authenticate(self):
+        set_policy("radius-code", scope=SCOPE.AUTH, action=f"{PushAction.PUSH_CODE_TO_PHONE}=true")
+        for reason in (None, "cancelled"):
+            with self.subTest(reason=reason):
+                state, transaction_id = self.start()
+                self.answer(transaction_id, decline=True, reason=reason)
+                self.packet(self.radius(state, **{"pass": ""}), "Access-Reject")
+                delete_challenges(transaction_id=transaction_id)
+        state, transaction_id = self.start()
+        code = self.answer(transaction_id)["display_code"]
+        self.packet(self.radius(state, **{"pass": code, "radius_nas": "foreign"}), "Access-Reject")
+        self.assertEqual(1, len(get_challenges(transaction_id=transaction_id)))
+        force_expire_challenges(transaction_id)
+        self.packet(self.radius(state, **{"pass": code}), "Access-Reject")
+
+    def test_code_to_phone_still_requires_usable_token_and_final_authorization(self):
+        set_policy("radius-code", scope=SCOPE.AUTH, action=f"{PushAction.PUSH_CODE_TO_PHONE}=true")
+        state, transaction_id = self.start()
+        code = self.answer(transaction_id)["display_code"]
+        enable_token(self.serial, enable=False)
+        self.packet(self.radius(state, **{"pass": code}), "Access-Reject")
+        self.assertEqual(1, len(get_challenges(transaction_id=transaction_id)))
+        enable_token(self.serial, enable=True)
+        set_policy("radius-deny-push", scope=SCOPE.AUTHZ, action="serial=DENIED")
+        self.packet(self.radius(state, **{"pass": code}), "Access-Reject")

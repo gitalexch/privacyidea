@@ -126,7 +126,11 @@ class RadiusAdapterTestCase(unittest.TestCase):
                 with self.subTest(user=other_user), self.assertRaises(ParameterError):
                     radius._push_challenges("123", self.user)
             token.user = self.user
-            for mode in ("code_to_phone", "unsupported", None):
+            for mode in ("standard", "require_presence", "code_to_phone"):
+                challenge.get_data = lambda: {"mode": mode}
+                with self.subTest(mode=mode):
+                    self.assertEqual([challenge], radius._push_challenges("123", self.user))
+            for mode in ("unsupported", None):
                 challenge.get_data = lambda: {"mode": mode}
                 with self.subTest(mode=mode), self.assertRaises(ParameterError):
                     radius._push_challenges("123", self.user)
