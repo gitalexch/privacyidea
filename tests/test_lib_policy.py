@@ -37,6 +37,7 @@ from privacyidea.lib.resolver import (save_resolver, get_resolver_list,
 from privacyidea.lib.resolvers.PasswdIdResolver import IdResolver as PasswdIdResolver
 from privacyidea.lib.token import init_token, get_dynamic_policy_definitions
 from privacyidea.lib.tokens.emailtoken import EMAILACTION
+from privacyidea.lib.tokens.push_types import PushAction, PushKeyAlgorithm
 from privacyidea.lib.user import User
 from privacyidea.lib.utils.compare import PrimaryComparators
 from privacyidea.models import PolicyDescription, Policy, PolicyCondition, db, NodeName
@@ -1114,13 +1115,64 @@ class PolicyTestCase(MyTestCase):
             with self.assertRaises(TypeError):
                 action_menus["new_action"] = (MAIN_MENU.CONFIG,)
 
-            # Without policies in the scope, the rights are all actions in the order of the policy definitions,
-            # and the menus are those of all actions
-            self.assertEqual(list(definitions),
+            # Without policies in the scope, the rights are the bool actions in the order of the policy definitions
+            # except the restrictive ones, and the menus are those of the actions that are rights
+            expected_rights = [action for action, definition in definitions.items()
+                               if definition.get("type") == "bool" and definition.get("permissive", True)]
+            self.assertEqual(expected_rights,
                              policy_class.ui_get_rights(scope, logged_in_user.get("realm"),
                                                         logged_in_user["username"]))
-            expected_menus = {menu for definition in definitions.values() for menu in definition.get("mainmenu", [])}
+            expected_menus = {menu for action in expected_rights for menu in definitions[action].get("mainmenu", [])}
             self.assertEqual(expected_menus, set(policy_class.ui_get_main_menus(logged_in_user)))
+            # The "auditlog" action is still a right and gives the AUDIT menu
+            self.assertIn(PolicyAction.AUDIT, expected_rights)
+            self.assertIn(MAIN_MENU.AUDIT, definitions[PolicyAction.AUDIT]["mainmenu"])
+
+    def test_19c_restrictive_actions(self):
+        delete_all_policies()
+        policy_class = PolicyClass()
+        for scope, logged_in_user in ((SCOPE.ADMIN, {"username": "admin", "role": SCOPE.ADMIN}),
+                                      (SCOPE.USER, {"username": "cornelius", "realm": self.realm1,
+                                                    "role": SCOPE.USER})):
+            definitions = _action_definitions_for_scope(scope)
+            restrictive = {a for a, d in definitions.items() if d.get("permissive", True) is False}
+            value_actions = {a for a, d in definitions.items() if d.get("type") != "bool"}
+            # Every <type>_force_server_generate action is restrictive. Other restrictive bool actions are allowed.
+            force_actions = {a for a in definitions if a.endswith(f"_{PolicyAction.FORCE_SERVER_GENERATE}")}
+            self.assertTrue(force_actions, scope)
+            self.assertEqual(set(), force_actions - restrictive, scope)
+            # Only bool actions carry the key, an action with a value is never a right without policies
+            self.assertEqual(set(), restrictive & value_actions, scope)
+            rights = policy_class.ui_get_rights(scope, logged_in_user.get("realm"), logged_in_user["username"])
+            self.assertEqual([], [a for a in rights if a in restrictive | value_actions], scope)
+            self.assertIn("setrandompin", rights)
+            # Actions with a value take effect only through a policy
+            for action in (PolicyAction.OTPPINSETRANDOM, PolicyAction.SET_USER_ATTRIBUTES,
+                           PolicyAction.DELETE_USER_ATTRIBUTES, PolicyAction.HIDE_TOKENINFO, "sms_gateways",
+                           "hotp_hashlib", "hotp_otplen", "totp_timestep"):
+                self.assertIn(action, value_actions, (scope, action))
+                self.assertNotIn(action, rights, (scope, action))
+            # get_policy_action_menus still knows all actions
+            self.assertTrue((restrictive | value_actions) <= set(get_policy_action_menus(scope)))
+
+        self.assertIn("enrollHOTP", policy_class.ui_get_rights(SCOPE.ADMIN, None, "admin"))
+        set_policy("restrictive_admin", scope=SCOPE.ADMIN,
+                   action=["hotp_force_server_generate", "enrollHOTP"])
+        self.addCleanup(delete_policy, "restrictive_admin")
+        rights = policy_class.ui_get_rights(SCOPE.ADMIN, None, "admin")
+        self.assertIn("hotp_force_server_generate", rights)
+        self.assertIn("enrollHOTP", rights)
+        self.assertNotIn("totp_force_server_generate", rights)
+
+        # A policy that sets these actions makes them rights, with their values
+        set_policy("value_admin", scope=SCOPE.ADMIN,
+                   action="sms_gateways=gw1, otp_pin_set_random=6, hotp_hashlib=sha256")
+        self.addCleanup(delete_policy, "value_admin")
+        rights = policy_class.ui_get_rights(SCOPE.ADMIN, None, "admin")
+        for right in ("sms_gateways", "sms_gateways=gw1", "otp_pin_set_random", "otp_pin_set_random=6",
+                      "hotp_hashlib", "hotp_hashlib=sha256"):
+            self.assertIn(right, rights)
+        self.assertNotIn(PolicyAction.SET_USER_ATTRIBUTES, rights)
 
     def test_20_search_values(self):
         P = PolicyClass()
@@ -2805,6 +2857,55 @@ class PolicyTestCase(MyTestCase):
             exported = export_policies([{"name": "quotes", "description": "\"\"\" ''' #"}])
         self.assertIn("description = \"\"\" ''' #\n", exported)
         self.assertIn("contains both kinds of triple quotes", logs.output[0])
+
+    def test_52i_push_key_algorithms_only_takes_known_key_algorithms(self):
+        # The value is a space separated list of known key algorithms, as the enrollment reads it. Saving, updating
+        # and importing a policy refuse any other value and keep the stored policy.
+        action = PushAction.KEY_ALGORITHMS
+        rsa = PushKeyAlgorithm.RSA_4096.value
+        ec = PushKeyAlgorithm.SECP256R1.value
+        for value in [rsa, ec, f"{ec} {rsa}", f" {rsa}  {ec} ", f"{rsa} {rsa}"]:
+            with self.subTest(value=value):
+                self.assertTrue(validate_actions(SCOPE.ENROLL, f"{action}={value}"))
+                self.assertTrue(validate_actions(SCOPE.ENROLL, {action: value}))
+
+        allowed_text = f"Give one or more of {rsa}, {ec}, separated by spaces."
+        unknown_text = "Unknown key algorithms: {}. " + allowed_text
+        empty_text = f"No key algorithm given. {allowed_text}"
+        # An action without a value has the value True
+        refused = [("ed25519", unknown_text.format("ed25519")),
+                   (f"{ec} secp256r", unknown_text.format("secp256r")),
+                   ("RSA_4096 ed25519 ed25519", unknown_text.format("RSA_4096, ed25519")),
+                   ("", empty_text),
+                   ("  ", empty_text),
+                   (True, empty_text),
+                   ([ec], empty_text)]
+        set_policy("push_keys", scope=SCOPE.ENROLL, action=f"{action}={ec}")
+        for value, message in refused:
+            actions = [{action: value}]
+            if isinstance(value, str):
+                actions.append(f"{action}={value}")
+            elif value is True:
+                actions.append(action)
+            expected = f"Invalid value for action '{action}': {message}"
+            for refused_action in actions:
+                with self.subTest(action=refused_action):
+                    for write in [lambda: validate_actions(SCOPE.ENROLL, refused_action),
+                                  lambda: set_policy("push_keys_new", scope=SCOPE.ENROLL, action=refused_action),
+                                  lambda: set_policy("push_keys", action=refused_action)]:
+                        with self.assertRaises(ParameterError) as exception:
+                            write()
+                        self.assertEqual(expected, exception.exception.message)
+            with self.subTest(imported=value):
+                # The export writes the value as text, so the import can refuse it with another message
+                with self.assertRaises(ParameterError) as exception:
+                    import_policies(export_policies([{"name": "push_keys_import", "scope": SCOPE.ENROLL,
+                                                      "action": {action: value}}]))
+                self.assertIn(f"Invalid value for action '{action}'", exception.exception.message)
+            self.assertEqual([], get_policies(name="push_keys_new"))
+            self.assertEqual([], get_policies(name="push_keys_import"))
+            self.assertEqual({action: ec}, get_policies(name="push_keys")[0].get("action"))
+        delete_policy("push_keys")
 
     def test_53_set_policy_validate_realms(self):
         """
